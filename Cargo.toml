@@ -1,0 +1,40 @@
+[package]
+name = "wterm"
+version = "0.1.0"
+edition = "2021"
+authors = ["wrojas"]
+description = "Multi-pane terminal with radial layout and decorative animations"
+
+[dependencies]
+# Ventana y eventos (multiplataforma)
+winit = "0.30"
+
+# Renderizado GPU (DX12 en Windows, Metal en macOS, Vulkan en Linux)
+wgpu = "22"
+pollster = "0.3"
+bytemuck = { version = "1", features = ["derive"] }
+
+# Texto en GPU
+glyphon = "0.6"
+
+# PTY multiplataforma (ConPTY en Windows, Unix PTY en macOS/Linux)
+portable-pty = "0.8"
+
+# Parser ANSI/VT100
+vte = "0.13"
+
+# Emulación de terminal (re-activar cuando arreglemos rustix conflict)
+# alacritty_terminal = "0.24"
+
+# Utilidades
+anyhow = "1"
+thiserror = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+log = "0.4"
+env_logger = "0.11"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
