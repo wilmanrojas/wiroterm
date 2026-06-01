@@ -1,98 +1,98 @@
 # wterm
 
-Terminal multi-panel nativo escrito en Rust. Renderiza con GPU, corre un shell real por panel
-con su propio PTY, y emula ANSI/VT100 con un parser propio sobre `vte`.
+Native multi-pane terminal written in Rust. Renders on the GPU, runs a real shell per pane
+with its own PTY, and emulates ANSI/VT100 through `vte`.
 
-El layout no es libre: sigue un patrón fijo que se acomoda según cuántos paneles haya abiertos.
-A partir del quinto panel aparece una columna central que **nunca se subdivide**, rodeada por
-franjas superior, inferior y columnas laterales que sí crecen.
+The layout is not free-form: it follows a fixed pattern that adapts to how many panes are
+open. From the fifth pane onward a central column appears that **never subdivides**,
+surrounded by top and bottom strips and side columns that do grow.
 
 ## Stack
 
-- `winit` — ventana nativa multiplataforma
-- `wgpu` — pipeline en GPU (Metal en macOS, Vulkan en Linux, DX12 en Windows)
-- `glyphon` — texto monospace sobre wgpu, con spans coloreados
-- `vte` — parser ANSI/VT100
-- `portable-pty` — PTY cross-platform (ConPTY en Windows, Unix PTY en macOS/Linux)
+- `winit` — cross-platform native window
+- `wgpu` — GPU pipeline (Metal on macOS, Vulkan on Linux, DX12 on Windows)
+- `glyphon` — monospace text on wgpu, with colored spans
+- `vte` — ANSI/VT100 parser
+- `portable-pty` — cross-platform PTY (ConPTY on Windows, Unix PTY on macOS/Linux)
 
-## Estado
+## Status
 
-Funciona:
+Working:
 
-- N sesiones de shell, una por panel, cada una con su propio buffer ANSI
-- Layout que se recalcula al abrir paneles
-- Parser ANSI con foreground en 16/256/RGB
-- 5 temas pre-armados (Retro, Dark Slate, Solarized Dark, Dracula, Light)
-- Zoom toggle, command mode para foco directo, números de panel en la esquina
-- Cursor visible en el panel enfocado
-- PTY se redimensiona al rect real del panel (el shell se entera del tamaño nuevo)
-- Color de archivos/directorios coherente con el tema, vía `LS_COLORS` + `LSCOLORS`
+- N shell sessions, one per pane, each with its own ANSI buffer
+- Layout recomputed on every pane add
+- ANSI parser with foreground in 16/256/RGB
+- 5 built-in themes (Retro, Dark Slate, Solarized Dark, Dracula, Light)
+- Zoom toggle, command mode for direct focus, pane numbers in the corner
+- Visible cursor in the focused pane
+- PTY resizes to the actual pane rect, so the shell knows its real size
+- File/directory coloring that matches the theme, via `LS_COLORS` + `LSCOLORS`
 
-Pendiente:
+Pending:
 
-- Background color por celda (los `bg` ANSI se ignoran en el render)
-- Bold/italic/underline (se trackean en el grid pero no se aplican visualmente)
-- Cerrar paneles
+- Per-cell background color (ANSI `bg` is ignored in render)
+- Bold/italic/underline (tracked in the grid but not applied visually)
+- Closing panes
 - Scrollback
 - Mouse
 
 ## Build
 
-Necesitás Rust estable. Para una experiencia decente:
+You need stable Rust. For a decent experience:
 
 ```sh
 cargo run --release
 ```
 
-El primer build tarda — la cadena de wgpu y glyphon es larga. En desarrollo cotidiano alcanza
-con `cargo run`, pero el typing se siente más lento sin optimizaciones.
+The first build takes a while — the wgpu and glyphon dependency chain is long. For day-to-day
+development `cargo run` works, but typing feels slower without optimizations.
 
-## Atajos
+## Shortcuts
 
-| Tecla | Acción |
+| Key | Action |
 |---|---|
-| `Ctrl+=` o `Ctrl++` | Agregar panel + sesión |
-| `Ctrl+Tab` | Ciclar foco al siguiente panel |
-| `Ctrl+P` + número + `Enter` | Foco directo al panel N |
-| `Ctrl+Shift+Z` | Zoom toggle del panel enfocado |
-| `Ctrl+;` | Ciclar tema |
-| `Esc` | Cancelar command mode |
-| `Ctrl+<letra>` | Byte de control al shell (`Ctrl+C`, `Ctrl+D`, etc.) |
+| `Ctrl+=` or `Ctrl++` | Add a pane + session |
+| `Ctrl+Tab` | Cycle focus to the next pane |
+| `Ctrl+P` + number + `Enter` | Focus pane N directly |
+| `Ctrl+Shift+Z` | Toggle zoom on the focused pane |
+| `Ctrl+;` | Cycle theme |
+| `Esc` | Cancel command mode |
+| `Ctrl+<letter>` | Send a control byte to the shell (`Ctrl+C`, `Ctrl+D`, etc.) |
 
 ## Layout
 
-| Paneles | Distribución |
+| Panes | Distribution |
 |---|---|
-| 1 | Pantalla completa |
-| 2–4 | Franjas horizontales de igual altura |
-| 5 | Top + (izq, **centro fijo**, der) + bottom |
-| 6 | Top se divide en 2 columnas |
-| 7 | Bottom se divide en 2 columnas |
-| 8 | Top en 3 columnas |
-| 9 | Bottom en 3 columnas |
-| 10+ | Ciclo de 8 operaciones que subdivide top[0..2], bottom[0..2], la columna izquierda y la derecha. El centro nunca se toca. |
+| 1 | Fullscreen |
+| 2–4 | Horizontal strips of equal height |
+| 5 | Top + (left, **fixed center**, right) + bottom |
+| 6 | Top splits into 2 columns |
+| 7 | Bottom splits into 2 columns |
+| 8 | Top into 3 columns |
+| 9 | Bottom into 3 columns |
+| 10+ | An 8-step cycle that subdivides top[0..2], bottom[0..2], the left and right columns. The center is never touched. |
 
-La idea es que el panel central quede como ancla visual estable mientras los satélites
-se van repartiendo el resto del espacio.
+The idea is that the central pane stays as a stable visual anchor while the satellites share
+the rest of the space.
 
-## Temas
+## Themes
 
-Definidos en `src/config/settings.rs`. Cada tema declara:
+Defined in `src/config/settings.rs`. Each theme declares:
 
-- background de la ventana
-- color de paneles inactivos / del enfocado
-- color base del texto
-- colores para directorios, archivos y ejecutables
+- window background
+- color for inactive panes / for the focused one
+- base text color
+- colors for directories, files, and executables
 
-Los últimos tres se inyectan al shell vía `LS_COLORS` (formato GNU, RGB exacto) y `LSCOLORS`
-(formato BSD, paleta de 8). En macOS el `ls` por defecto es BSD y solo respeta el segundo:
-para ver los colores RGB del tema instalá `gls` (`brew install coreutils`) o `eza`.
+The last three are injected into the shell via `LS_COLORS` (GNU format, exact RGB) and
+`LSCOLORS` (BSD format, 8-color palette). On macOS the default `ls` is BSD and only respects
+the second one: to see the theme's RGB colors install `gls` (`brew install coreutils`) or `eza`.
 
-Las sesiones existentes mantienen los env vars con que arrancaron. Si cambiás tema y querés
-que las sesiones actuales se actualicen, hacé `exec $SHELL` o abrí un panel nuevo.
+Existing sessions keep the env vars they were started with. If you change theme and want
+the current sessions to pick up the new colors, run `exec $SHELL` or open a new pane.
 
-## Licencia
+## License
 
-MIT. Ver [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
 
 Copyright (c) 2026 Wilman Rojas
