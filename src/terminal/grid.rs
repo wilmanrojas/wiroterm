@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Color {
     Default,
@@ -104,10 +106,22 @@ impl Default for Cell {
     }
 }
 
+#[derive(Clone)]
+pub struct ScrollbackLine {
+    pub cells: Vec<Cell>,
+    pub wrapped: bool,
+}
+
 pub struct Grid {
     pub rows: usize,
     pub cols: usize,
     pub cells: Vec<Cell>,
+    /// `line_wrapped[r] = true` significa que la fila r continúa en r+1 por auto-wrap.
+    pub line_wrapped: Vec<bool>,
+    pub scrollback: VecDeque<ScrollbackLine>,
+    pub scrollback_limit: usize,
+    /// Offset de scroll en líneas desde el fondo. 0 = vista live (visible normal).
+    pub scroll_offset: usize,
     pub cursor_row: usize,
     pub cursor_col: usize,
     pub current_fg: Color,
@@ -116,11 +130,15 @@ pub struct Grid {
 }
 
 impl Grid {
-    pub fn new(rows: usize, cols: usize) -> Self {
+    pub fn new(rows: usize, cols: usize, scrollback_limit: usize) -> Self {
         Self {
             rows,
             cols,
             cells: vec![Cell::default(); rows * cols],
+            line_wrapped: vec![false; rows],
+            scrollback: VecDeque::new(),
+            scrollback_limit,
+            scroll_offset: 0,
             cursor_row: 0,
             cursor_col: 0,
             current_fg: Color::Default,
@@ -135,7 +153,18 @@ impl Grid {
 
     pub fn put_char(&mut self, ch: char) {
         if self.cursor_col >= self.cols {
-            self.newline();
+            if let Some(w) = self.line_wrapped.get_mut(self.cursor_row) {
+                *w = true;
+            }
+            self.cursor_col = 0;
+            if self.cursor_row + 1 < self.rows {
+                self.cursor_row += 1;
+            } else {
+                self.scroll_up(1);
+            }
+            if let Some(w) = self.line_wrapped.get_mut(self.cursor_row) {
+                *w = false;
+            }
         }
         let r = self.cursor_row.min(self.rows.saturating_sub(1));
         let c = self.cursor_col;
@@ -149,15 +178,6 @@ impl Grid {
         cell.bg = bg;
         cell.flags = flags;
         self.cursor_col += 1;
-    }
-
-    pub fn newline(&mut self) {
-        self.cursor_col = 0;
-        if self.cursor_row + 1 < self.rows {
-            self.cursor_row += 1;
-        } else {
-            self.scroll_up(1);
-        }
     }
 
     pub fn line_feed(&mut self) {
@@ -186,16 +206,33 @@ impl Grid {
     pub fn scroll_up(&mut self, n: usize) {
         let n = n.min(self.rows);
         for _ in 0..n {
+            // Guardar la fila superior en scrollback antes de descartarla.
+            if self.scrollback_limit > 0 && self.cols > 0 {
+                let top_cells: Vec<Cell> = self.cells[..self.cols].to_vec();
+                let top_wrapped = self.line_wrapped.first().copied().unwrap_or(false);
+                self.scrollback.push_back(ScrollbackLine {
+                    cells: top_cells,
+                    wrapped: top_wrapped,
+                });
+                while self.scrollback.len() > self.scrollback_limit {
+                    self.scrollback.pop_front();
+                }
+            }
+
             for r in 0..self.rows.saturating_sub(1) {
                 let src = (r + 1) * self.cols;
                 let dst = r * self.cols;
                 for c in 0..self.cols {
                     self.cells[dst + c] = self.cells[src + c];
                 }
+                self.line_wrapped[r] = self.line_wrapped[r + 1];
             }
-            let last = self.rows.saturating_sub(1) * self.cols;
+            let last = self.rows.saturating_sub(1);
             for c in 0..self.cols {
-                self.cells[last + c] = Cell::default();
+                self.cells[last * self.cols + c] = Cell::default();
+            }
+            if last < self.line_wrapped.len() {
+                self.line_wrapped[last] = false;
             }
         }
     }
@@ -212,16 +249,35 @@ impl Grid {
                 for c in &mut self.cells[cursor..] {
                     *c = Cell::default();
                 }
+                let start = self.cursor_row + 1;
+                if start < self.line_wrapped.len() {
+                    for w in &mut self.line_wrapped[start..] {
+                        *w = false;
+                    }
+                }
+                if self.cursor_col == 0 {
+                    if let Some(w) = self.line_wrapped.get_mut(self.cursor_row) {
+                        *w = false;
+                    }
+                }
             }
             1 => {
                 let end = (cursor + 1).min(self.cells.len());
                 for c in &mut self.cells[..end] {
                     *c = Cell::default();
                 }
+                if self.cursor_row < self.line_wrapped.len() {
+                    for w in &mut self.line_wrapped[..self.cursor_row] {
+                        *w = false;
+                    }
+                }
             }
             _ => {
                 for c in &mut self.cells {
                     *c = Cell::default();
+                }
+                for w in &mut self.line_wrapped {
+                    *w = false;
                 }
             }
         }
@@ -236,6 +292,11 @@ impl Grid {
                 for c in &mut self.cells[cursor..row_end] {
                     *c = Cell::default();
                 }
+                if self.cursor_col == 0 {
+                    if let Some(w) = self.line_wrapped.get_mut(self.cursor_row) {
+                        *w = false;
+                    }
+                }
             }
             1 => {
                 let end = (cursor + 1).min(row_end);
@@ -247,6 +308,9 @@ impl Grid {
                 for c in &mut self.cells[row_start..row_end] {
                     *c = Cell::default();
                 }
+                if let Some(w) = self.line_wrapped.get_mut(self.cursor_row) {
+                    *w = false;
+                }
             }
         }
     }
@@ -255,31 +319,241 @@ impl Grid {
         if rows == self.rows && cols == self.cols {
             return;
         }
-        let mut new_cells = vec![Cell::default(); rows * cols];
-        let r_copy = rows.min(self.rows);
-        let c_copy = cols.min(self.cols);
-        for r in 0..r_copy {
-            for c in 0..c_copy {
-                new_cells[r * cols + c] = self.cells[r * self.cols + c];
+        if rows == 0 || cols == 0 {
+            self.cells = Vec::new();
+            self.line_wrapped = Vec::new();
+            self.rows = rows;
+            self.cols = cols;
+            self.cursor_row = 0;
+            self.cursor_col = 0;
+            return;
+        }
+
+        // Mover el contenido visible al scrollback antes de limpiar.
+        // Esto evita el conflicto entre nuestro reflow y el redraw que hace zsh al recibir
+        // SIGWINCH (zsh trackea su prompt internamente y deja artefactos si el grid no
+        // arranca limpio). El contenido sigue accesible con Ctrl+PageUp.
+        let mut last_non_empty = 0;
+        for r in 0..self.rows {
+            let row_slice = &self.cells[r * self.cols..(r + 1) * self.cols];
+            let wrapped = self.line_wrapped.get(r).copied().unwrap_or(false);
+            if wrapped || trim_trailing_blanks(row_slice) > 0 {
+                last_non_empty = r + 1;
             }
         }
-        self.cells = new_cells;
+        for r in 0..last_non_empty {
+            let row_cells = self.cells[r * self.cols..(r + 1) * self.cols].to_vec();
+            let wrapped = self.line_wrapped.get(r).copied().unwrap_or(false);
+            self.scrollback.push_back(ScrollbackLine {
+                cells: row_cells,
+                wrapped,
+            });
+        }
+        while self.scrollback.len() > self.scrollback_limit {
+            self.scrollback.pop_front();
+        }
+
+        self.cells = vec![Cell::default(); rows * cols];
+        self.line_wrapped = vec![false; rows];
         self.rows = rows;
         self.cols = cols;
-        self.cursor_row = self.cursor_row.min(rows.saturating_sub(1));
-        self.cursor_col = self.cursor_col.min(cols.saturating_sub(1));
+        self.cursor_row = 0;
+        self.cursor_col = 0;
+    }
+
+    fn extract_logical_with_cursor(&self) -> (Vec<Vec<Cell>>, usize, usize) {
+        let mut lines: Vec<Vec<Cell>> = Vec::new();
+        let mut current: Vec<Cell> = Vec::new();
+
+        // Líneas del scrollback (sin cursor).
+        for sl in &self.scrollback {
+            let take = if sl.wrapped {
+                sl.cells.len()
+            } else {
+                trim_trailing_blanks(&sl.cells)
+            };
+            for c in 0..take {
+                current.push(sl.cells[c]);
+            }
+            if !sl.wrapped {
+                lines.push(std::mem::take(&mut current));
+            }
+        }
+
+        // Líneas del grid visible (con cursor).
+        let mut cursor_line_idx = 0;
+        let mut cursor_offset = 0;
+        let mut cursor_set = false;
+
+        for r in 0..self.rows {
+            let row_slice = &self.cells[r * self.cols..(r + 1) * self.cols];
+            let wrapped = self.line_wrapped.get(r).copied().unwrap_or(false);
+            let take = if wrapped || r == self.cursor_row {
+                self.cols
+            } else {
+                trim_trailing_blanks(row_slice)
+            };
+
+            if r == self.cursor_row && !cursor_set {
+                cursor_line_idx = lines.len();
+                cursor_offset = current.len() + self.cursor_col.min(self.cols);
+                cursor_set = true;
+            }
+
+            for c in 0..take {
+                current.push(row_slice[c]);
+            }
+
+            if !wrapped {
+                lines.push(std::mem::take(&mut current));
+            }
+        }
+
+        if !current.is_empty() {
+            lines.push(current);
+        }
+
+        if lines.is_empty() {
+            lines.push(Vec::new());
+        }
+
+        if !cursor_set {
+            cursor_line_idx = lines.len() - 1;
+            cursor_offset = 0;
+        }
+
+        (lines, cursor_line_idx, cursor_offset)
+    }
+
+    pub fn scroll_view_up(&mut self, step: usize) {
+        let max = self.scrollback.len();
+        self.scroll_offset = (self.scroll_offset + step).min(max);
+    }
+
+    pub fn scroll_view_down(&mut self, step: usize) {
+        self.scroll_offset = self.scroll_offset.saturating_sub(step);
+    }
+
+    pub fn reset_scroll(&mut self) -> bool {
+        if self.scroll_offset > 0 {
+            self.scroll_offset = 0;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn snapshot(&self, version: u64) -> GridSnapshot {
+        let offset = self.scroll_offset.min(self.scrollback.len());
+        if offset == 0 {
+            return GridSnapshot {
+                version,
+                rows: self.rows,
+                cols: self.cols,
+                cells: self.cells.clone(),
+                cursor_row: self.cursor_row,
+                cursor_col: self.cursor_col,
+            };
+        }
+
+        // Vista scrolleada: scrollback's last `offset` arriba + visible's first (rows - offset) abajo.
+        let from_scrollback = offset.min(self.rows);
+        let from_visible = self.rows - from_scrollback;
+        let sb_start = self.scrollback.len() - offset;
+
+        let mut cells = vec![Cell::default(); self.rows * self.cols];
+        for i in 0..from_scrollback {
+            let sl = &self.scrollback[sb_start + i];
+            for (c, cell) in sl.cells.iter().take(self.cols).enumerate() {
+                cells[i * self.cols + c] = *cell;
+            }
+        }
+        for i in 0..from_visible {
+            for c in 0..self.cols {
+                cells[(from_scrollback + i) * self.cols + c] = self.cells[i * self.cols + c];
+            }
+        }
+
         GridSnapshot {
             version,
             rows: self.rows,
             cols: self.cols,
-            cells: self.cells.clone(),
-            cursor_row: self.cursor_row,
-            cursor_col: self.cursor_col,
+            cells,
+            // Cursor off-grid → el render lo oculta.
+            cursor_row: self.rows,
+            cursor_col: 0,
         }
     }
+}
+
+fn cell_is_blank(cell: &Cell) -> bool {
+    cell.ch == ' '
+        && matches!(cell.fg, Color::Default)
+        && matches!(cell.bg, Color::Default)
+        && cell.flags == CellFlags::empty()
+}
+
+fn trim_trailing_blanks(cells: &[Cell]) -> usize {
+    let mut t = cells.len();
+    while t > 0 && cell_is_blank(&cells[t - 1]) {
+        t -= 1;
+    }
+    t
+}
+
+fn reflow_lines(
+    lines: &[Vec<Cell>],
+    new_cols: usize,
+    cursor_line_idx: usize,
+    cursor_offset: usize,
+) -> (Vec<Vec<Cell>>, Vec<bool>, usize, usize) {
+    let mut rows: Vec<Vec<Cell>> = Vec::new();
+    let mut wrapped: Vec<bool> = Vec::new();
+    let mut cur_row = 0;
+    let mut cur_col = 0;
+    let mut cursor_placed = false;
+
+    for (li, line) in lines.iter().enumerate() {
+        let is_cursor_line = li == cursor_line_idx;
+
+        if line.is_empty() {
+            rows.push(Vec::new());
+            wrapped.push(false);
+            if is_cursor_line && !cursor_placed {
+                cur_row = rows.len() - 1;
+                cur_col = 0;
+                cursor_placed = true;
+            }
+            continue;
+        }
+
+        let chunks: Vec<&[Cell]> = line.chunks(new_cols).collect();
+        let n_chunks = chunks.len();
+        for (ci, chunk) in chunks.iter().enumerate() {
+            rows.push(chunk.to_vec());
+            wrapped.push(ci < n_chunks - 1);
+
+            if is_cursor_line && !cursor_placed {
+                let chunk_start = ci * new_cols;
+                let chunk_end = chunk_start + chunk.len();
+                if cursor_offset >= chunk_start && cursor_offset < chunk_end {
+                    cur_row = rows.len() - 1;
+                    cur_col = cursor_offset - chunk_start;
+                    cursor_placed = true;
+                } else if ci == n_chunks - 1 && cursor_offset >= chunk_end {
+                    cur_row = rows.len() - 1;
+                    cur_col = chunk.len();
+                    cursor_placed = true;
+                }
+            }
+        }
+    }
+
+    if !cursor_placed && !rows.is_empty() {
+        cur_row = rows.len() - 1;
+    }
+
+    (rows, wrapped, cur_row, cur_col)
 }
 
 #[derive(Clone)]

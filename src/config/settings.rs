@@ -1,3 +1,9 @@
+/// Cantidad máxima de líneas que se preservan en el scrollback de cada panel.
+/// Las líneas que pasan por encima del tope visible se guardan acá y se vuelven a
+/// renderizar cuando el grid crece (zoom, redimensionar ventana, etc).
+/// Ajustá el número según cuánto historial querés conservar (más → más RAM).
+pub const SCROLLBACK_LIMIT: usize = 5000;
+
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub name: &'static str,

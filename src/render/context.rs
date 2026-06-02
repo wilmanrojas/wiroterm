@@ -10,6 +10,13 @@ use crate::render::pipeline::PanePipeline;
 use crate::render::text::{Overlay, TextStage};
 use crate::terminal::grid::GridSnapshot;
 
+pub struct Spotlight {
+    pub rect: Rect,
+    pub color: [f32; 4],
+    pub grid: GridSnapshot,
+    pub text_color: [u8; 3],
+}
+
 pub struct RenderContext {
     pub surface: wgpu::Surface<'static>,
     pub device: wgpu::Device,
@@ -103,6 +110,7 @@ impl RenderContext {
         theme: Theme,
         cursor: Option<(Rect, [f32; 4])>,
         overlays: &[Overlay],
+        spotlight: Option<&Spotlight>,
     ) -> Result<(), wgpu::SurfaceError> {
         self.pane_pipeline.update_uniforms(
             &self.queue,
@@ -134,6 +142,21 @@ impl RenderContext {
             self.pane_pipeline.update_cursor(&self.queue, rect, color);
         }
 
+        if let Some(sp) = spotlight {
+            let full = Rect::new(0.0, 0.0, self.size.width as f32, self.size.height as f32);
+            self.pane_pipeline
+                .update_backdrop(&self.queue, full, [0.0, 0.0, 0.0, 0.5]);
+            self.pane_pipeline
+                .update_spotlight(&self.queue, sp.rect, sp.color);
+            self.text_stage.prepare_spotlight(
+                &self.device,
+                &self.queue,
+                sp.rect,
+                &sp.grid,
+                sp.text_color,
+            );
+        }
+
         let frame = self.surface.get_current_texture()?;
         let view = frame
             .texture
@@ -163,6 +186,11 @@ impl RenderContext {
             self.pane_pipeline.draw(&mut pass, panes.len() as u32);
             if has_text {
                 self.text_stage.render(&mut pass);
+            }
+            if spotlight.is_some() {
+                self.pane_pipeline.draw_backdrop(&mut pass);
+                self.pane_pipeline.draw_spotlight(&mut pass);
+                self.text_stage.render_spotlight(&mut pass);
             }
             if cursor.is_some() {
                 self.pane_pipeline.draw_cursor(&mut pass);

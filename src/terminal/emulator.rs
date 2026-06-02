@@ -8,9 +8,9 @@ pub struct Emulator {
 }
 
 impl Emulator {
-    pub fn new(rows: usize, cols: usize) -> Self {
+    pub fn new(rows: usize, cols: usize, scrollback_limit: usize) -> Self {
         Self {
-            grid: Grid::new(rows, cols),
+            grid: Grid::new(rows, cols, scrollback_limit),
             version: 0,
         }
     }
@@ -31,6 +31,32 @@ impl Emulator {
     pub fn resize(&mut self, rows: usize, cols: usize) {
         self.grid.resize(rows, cols);
         self.touch();
+    }
+
+    pub fn scroll_view_up(&mut self, step: usize) {
+        let prev = self.grid.scroll_offset;
+        self.grid.scroll_view_up(step);
+        if self.grid.scroll_offset != prev {
+            self.touch();
+        }
+    }
+
+    pub fn scroll_view_down(&mut self, step: usize) {
+        let prev = self.grid.scroll_offset;
+        self.grid.scroll_view_down(step);
+        if self.grid.scroll_offset != prev {
+            self.touch();
+        }
+    }
+
+    pub fn reset_scroll(&mut self) {
+        if self.grid.reset_scroll() {
+            self.touch();
+        }
+    }
+
+    pub fn page_size(&self) -> usize {
+        self.grid.rows.max(1)
     }
 }
 

@@ -17,16 +17,43 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn spawn(rows: u16, cols: u16, theme: Theme) -> Result<Self> {
+    pub fn spawn(rows: u16, cols: u16, theme: Theme, scrollback_limit: usize) -> Result<Self> {
         let (pty, reader) = spawn_shell(rows, cols, theme)?;
-        let emulator = Arc::new(Mutex::new(Emulator::new(rows as usize, cols as usize)));
+        let emulator = Arc::new(Mutex::new(Emulator::new(
+            rows as usize,
+            cols as usize,
+            scrollback_limit,
+        )));
         spawn_reader_thread(reader, emulator.clone());
         Ok(Self { emulator, pty })
     }
 
     pub fn write_input(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        if let Ok(mut e) = self.emulator.lock() {
+            e.reset_scroll();
+        }
         self.pty.writer.write_all(bytes)?;
         self.pty.writer.flush()
+    }
+
+    pub fn scroll_view_up_page(&self) {
+        if let Ok(mut e) = self.emulator.lock() {
+            let step = e.page_size();
+            e.scroll_view_up(step);
+        }
+    }
+
+    pub fn scroll_view_down_page(&self) {
+        if let Ok(mut e) = self.emulator.lock() {
+            let step = e.page_size();
+            e.scroll_view_down(step);
+        }
+    }
+
+    pub fn reset_scroll(&self) {
+        if let Ok(mut e) = self.emulator.lock() {
+            e.reset_scroll();
+        }
     }
 
     pub fn snapshot_grid(&self) -> Option<GridSnapshot> {

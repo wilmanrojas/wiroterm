@@ -7,10 +7,10 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
-use crate::config::settings::{Theme, THEMES};
+use crate::config::settings::{Theme, SCROLLBACK_LIMIT, THEMES};
 use crate::layout::geometry::Rect;
 use crate::layout::radial::{compute, RadialConfig, RadialLayout};
-use crate::render::context::RenderContext;
+use crate::render::context::{RenderContext, Spotlight};
 use crate::render::text::{Overlay, CHAR_WIDTH, LINE_HEIGHT, OVERLAY_LINE_HEIGHT, TEXT_PADDING};
 use crate::terminal::grid::GridSnapshot;
 use crate::terminal::session::Session;
@@ -26,6 +26,7 @@ pub struct App {
     focused: usize,
     theme_index: usize,
     zoomed: bool,
+    focus_mode: bool,
     command_mode: bool,
     command_buffer: String,
 }
@@ -43,6 +44,7 @@ impl Default for App {
             focused: 0,
             theme_index: 0,
             zoomed: false,
+            focus_mode: false,
             command_mode: false,
             command_buffer: String::new(),
         }
@@ -82,12 +84,23 @@ impl App {
 
     fn toggle_zoom(&mut self) {
         self.zoomed = !self.zoomed;
+        if self.zoomed {
+            self.focus_mode = false;
+        }
         log::info!("zoom -> {}", self.zoomed);
         self.update_title();
     }
 
+    fn toggle_focus_mode(&mut self) {
+        self.focus_mode = !self.focus_mode;
+        if self.focus_mode {
+            self.zoomed = false;
+        }
+        log::info!("focus_mode -> {}", self.focus_mode);
+    }
+
     fn add_pane(&mut self) {
-        match Session::spawn(24, 80, self.theme()) {
+        match Session::spawn(24, 80, self.theme(), SCROLLBACK_LIMIT) {
             Ok(s) => {
                 self.sessions.push(s);
                 self.session_sizes.push((0, 0));
@@ -133,11 +146,28 @@ impl App {
             }
             return;
         }
+        // Si focus_mode está activo, la sesión enfocada se redimensiona al rect del spotlight.
+        let spotlight_rect: Option<Rect> = if self.focus_mode {
+            self.ctx.as_ref().map(|c| {
+                let win_w = c.size.width as f32;
+                let win_h = c.size.height as f32;
+                let sp_w = win_w * 0.6;
+                let sp_h = win_h * 0.75;
+                Rect::new((win_w - sp_w) / 2.0, (win_h - sp_h) / 2.0, sp_w, sp_h)
+            })
+        } else {
+            None
+        };
+        let focused = self.focused;
         let n = self.sessions.len().min(layout.rects.len());
         for i in 0..n {
-            let pane = layout.rects[i];
-            let cols = ((pane.w - 2.0 * TEXT_PADDING) / CHAR_WIDTH).floor().max(1.0) as u16;
-            let rows = ((pane.h - 2.0 * TEXT_PADDING) / LINE_HEIGHT).floor().max(1.0) as u16;
+            let rect = if i == focused {
+                spotlight_rect.unwrap_or(layout.rects[i])
+            } else {
+                layout.rects[i]
+            };
+            let cols = ((rect.w - 2.0 * TEXT_PADDING) / CHAR_WIDTH).floor().max(1.0) as u16;
+            let rows = ((rect.h - 2.0 * TEXT_PADDING) / LINE_HEIGHT).floor().max(1.0) as u16;
             if self.session_sizes[i] != (rows, cols) {
                 if let Err(e) = self.sessions[i].resize(rows, cols) {
                     log::warn!("resize session {i} failed: {e}");
@@ -224,6 +254,24 @@ impl App {
                 return;
             }
 
+            if matches!(&event.logical_key, Key::Character(s) if s.eq_ignore_ascii_case("f")) {
+                self.toggle_focus_mode();
+                return;
+            }
+
+            if event.physical_key == PhysicalKey::Code(KeyCode::PageUp) {
+                if let Some(s) = self.sessions.get(self.focused) {
+                    s.scroll_view_up_page();
+                }
+                return;
+            }
+            if event.physical_key == PhysicalKey::Code(KeyCode::PageDown) {
+                if let Some(s) = self.sessions.get(self.focused) {
+                    s.scroll_view_down_page();
+                }
+                return;
+            }
+
             if let Key::Character(s) = &event.logical_key {
                 if let Some(c) = s.chars().next() {
                     if c.is_ascii_alphabetic() {
@@ -265,7 +313,7 @@ impl ApplicationHandler for App {
         );
         let ctx = pollster::block_on(RenderContext::new(window.clone()))
             .expect("failed to initialize render context");
-        match Session::spawn(24, 80, self.theme()) {
+        match Session::spawn(24, 80, self.theme(), SCROLLBACK_LIMIT) {
             Ok(s) => {
                 self.sessions.push(s);
                 self.session_sizes.push((0, 0));
@@ -329,6 +377,9 @@ impl ApplicationHandler for App {
                     let cursor = visible_focused.and_then(|f| {
                         let pane = layout.rects.get(f)?;
                         let snap = grids.get(f)?.as_ref()?;
+                        if snap.cursor_row >= snap.rows {
+                            return None;
+                        }
                         let inner_h = (pane.h - 2.0 * TEXT_PADDING).max(1.0);
                         let visible_lines = (inner_h / LINE_HEIGHT) as usize;
                         let scroll = snap.rows.saturating_sub(visible_lines);
@@ -386,13 +437,74 @@ impl ApplicationHandler for App {
                         });
                     }
 
+                    // Spotlight: panel enfocado centrado al 60% × 75% con transparencia.
+                    let mut spotlight: Option<Spotlight> = None;
+                    let mut spotlight_cursor: Option<(Rect, [f32; 4])> = None;
+                    if self.focus_mode && !zoomed {
+                        if let Some(snap) =
+                            self.sessions.get(self.focused).and_then(|s| s.snapshot_grid())
+                        {
+                            let win_w = ctx.size.width as f32;
+                            let win_h = ctx.size.height as f32;
+                            let sp_w = win_w * 0.6;
+                            let sp_h = win_h * 0.75;
+                            let sp_x = (win_w - sp_w) / 2.0;
+                            let sp_y = (win_h - sp_h) / 2.0;
+                            let sp_rect = Rect::new(sp_x, sp_y, sp_w, sp_h);
+                            let color = [
+                                theme.pane_focused[0],
+                                theme.pane_focused[1],
+                                theme.pane_focused[2],
+                                0.92,
+                            ];
+
+                            // Cursor del spotlight
+                            if snap.cursor_row < snap.rows {
+                                let inner_h = (sp_h - 2.0 * TEXT_PADDING).max(1.0);
+                                let visible_lines = (inner_h / LINE_HEIGHT) as usize;
+                                let scroll = snap.rows.saturating_sub(visible_lines);
+                                if snap.cursor_row >= scroll {
+                                    let screen_row = snap.cursor_row - scroll;
+                                    let cx =
+                                        sp_x + TEXT_PADDING + snap.cursor_col as f32 * CHAR_WIDTH;
+                                    let cy = sp_y + TEXT_PADDING + screen_row as f32 * LINE_HEIGHT;
+                                    let cr = Rect::new(cx, cy, CHAR_WIDTH, LINE_HEIGHT);
+                                    let [r, g, b] = theme.text_fg;
+                                    spotlight_cursor = Some((
+                                        cr,
+                                        [
+                                            r as f32 / 255.0,
+                                            g as f32 / 255.0,
+                                            b as f32 / 255.0,
+                                            0.55,
+                                        ],
+                                    ));
+                                }
+                            }
+
+                            spotlight = Some(Spotlight {
+                                rect: sp_rect,
+                                color,
+                                grid: snap,
+                                text_color: theme.text_fg,
+                            });
+                        }
+                    }
+
+                    let final_cursor = if spotlight.is_some() {
+                        spotlight_cursor
+                    } else {
+                        cursor
+                    };
+
                     match ctx.render(
                         &layout.rects,
                         &grids,
                         highlight,
                         render_theme,
-                        cursor,
+                        final_cursor,
                         &overlays,
+                        spotlight.as_ref(),
                     ) {
                         Ok(()) => {}
                         Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {

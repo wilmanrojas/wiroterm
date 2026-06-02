@@ -34,6 +34,8 @@ pub struct PanePipeline {
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     cursor_buffer: wgpu::Buffer,
+    spotlight_buffer: wgpu::Buffer,
+    backdrop_buffer: wgpu::Buffer,
 }
 
 impl PanePipeline {
@@ -164,6 +166,20 @@ impl PanePipeline {
             mapped_at_creation: false,
         });
 
+        let spotlight_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("spotlight instance buffer"),
+            size: std::mem::size_of::<PaneInstance>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let backdrop_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("backdrop instance buffer"),
+            size: std::mem::size_of::<PaneInstance>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         Self {
             pipeline,
             vertex_buffer,
@@ -172,7 +188,43 @@ impl PanePipeline {
             uniform_buffer,
             bind_group,
             cursor_buffer,
+            spotlight_buffer,
+            backdrop_buffer,
         }
+    }
+
+    pub fn update_backdrop(&self, queue: &wgpu::Queue, rect: Rect, color: [f32; 4]) {
+        let instance = PaneInstance {
+            pos: [rect.x, rect.y],
+            size: [rect.w, rect.h],
+            color,
+        };
+        queue.write_buffer(&self.backdrop_buffer, 0, bytemuck::bytes_of(&instance));
+    }
+
+    pub fn draw_backdrop(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        pass.set_vertex_buffer(1, self.backdrop_buffer.slice(..));
+        pass.draw(0..6, 0..1);
+    }
+
+    pub fn update_spotlight(&self, queue: &wgpu::Queue, rect: Rect, color: [f32; 4]) {
+        let instance = PaneInstance {
+            pos: [rect.x, rect.y],
+            size: [rect.w, rect.h],
+            color,
+        };
+        queue.write_buffer(&self.spotlight_buffer, 0, bytemuck::bytes_of(&instance));
+    }
+
+    pub fn draw_spotlight(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        pass.set_vertex_buffer(1, self.spotlight_buffer.slice(..));
+        pass.draw(0..6, 0..1);
     }
 
     pub fn update_cursor(&self, queue: &wgpu::Queue, rect: Rect, color: [f32; 4]) {

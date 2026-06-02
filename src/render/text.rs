@@ -25,8 +25,10 @@ pub struct TextStage {
     viewport: Viewport,
     atlas: TextAtlas,
     renderer: TextRenderer,
+    spotlight_renderer: TextRenderer,
     buffers: Vec<Buffer>,
     overlay_buffers: Vec<Buffer>,
+    spotlight_buffer: Buffer,
     cached_versions: Vec<u64>,
     cached_sizes: Vec<(f32, f32)>,
     cached_default_color: [u8; 3],
@@ -36,21 +38,27 @@ pub struct TextStage {
 
 impl TextStage {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
-        let font_system = FontSystem::new();
+        let mut font_system = FontSystem::new();
         let swash_cache = SwashCache::new();
         let cache = Cache::new(device);
         let viewport = Viewport::new(device, &cache);
         let mut atlas = TextAtlas::new(device, queue, &cache, format);
         let renderer =
             TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
+        let spotlight_renderer =
+            TextRenderer::new(&mut atlas, device, wgpu::MultisampleState::default(), None);
+        let spotlight_buffer =
+            Buffer::new(&mut font_system, Metrics::new(FONT_SIZE, LINE_HEIGHT));
         Self {
             font_system,
             swash_cache,
             viewport,
             atlas,
             renderer,
+            spotlight_renderer,
             buffers: Vec::new(),
             overlay_buffers: Vec::new(),
+            spotlight_buffer,
             cached_versions: Vec::new(),
             cached_sizes: Vec::new(),
             cached_default_color: [0, 0, 0],
@@ -215,6 +223,91 @@ impl TextStage {
     pub fn render<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
         if let Err(e) = self.renderer.render(&self.atlas, &self.viewport, pass) {
             log::warn!("text render error: {e}");
+        }
+    }
+
+    pub fn prepare_spotlight(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        rect: Rect,
+        grid: &GridSnapshot,
+        default_color: [u8; 3],
+    ) {
+        let padding = TEXT_PADDING;
+        let inner_w = (rect.w - 2.0 * padding).max(1.0);
+        let inner_h = (rect.h - 2.0 * padding).max(1.0);
+
+        let default_glyphon_color =
+            GlyphonColor::rgb(default_color[0], default_color[1], default_color[2]);
+        let default_attrs = Attrs::new().family(Family::Monospace);
+
+        self.spotlight_buffer
+            .set_size(&mut self.font_system, Some(inner_w), Some(inner_h));
+        let parts = build_spans(grid, default_glyphon_color);
+        if parts.is_empty() {
+            self.spotlight_buffer.set_text(
+                &mut self.font_system,
+                "",
+                default_attrs,
+                Shaping::Advanced,
+            );
+        } else {
+            let spans = parts
+                .iter()
+                .map(|(s, c)| (s.as_str(), default_attrs.color(*c)));
+            self.spotlight_buffer.set_rich_text(
+                &mut self.font_system,
+                spans,
+                default_attrs,
+                Shaping::Advanced,
+            );
+        }
+        self.spotlight_buffer
+            .shape_until_scroll(&mut self.font_system, false);
+
+        let total = self.spotlight_buffer.layout_runs().count();
+        let visible = (inner_h / self.line_height) as usize;
+        if total > visible {
+            let mut scroll = self.spotlight_buffer.scroll();
+            scroll.line = total - visible;
+            self.spotlight_buffer.set_scroll(scroll);
+        }
+
+        let area = TextArea {
+            buffer: &self.spotlight_buffer,
+            left: rect.x + padding,
+            top: rect.y + padding,
+            scale: 1.0,
+            bounds: TextBounds {
+                left: rect.x as i32,
+                top: rect.y as i32,
+                right: (rect.x + rect.w) as i32,
+                bottom: (rect.y + rect.h) as i32,
+            },
+            default_color: default_glyphon_color,
+            custom_glyphs: &[],
+        };
+
+        if let Err(e) = self.spotlight_renderer.prepare(
+            device,
+            queue,
+            &mut self.font_system,
+            &mut self.atlas,
+            &mut self.viewport,
+            [area],
+            &mut self.swash_cache,
+        ) {
+            log::warn!("spotlight prepare error: {e}");
+        }
+    }
+
+    pub fn render_spotlight<'a>(&'a self, pass: &mut wgpu::RenderPass<'a>) {
+        if let Err(e) = self
+            .spotlight_renderer
+            .render(&self.atlas, &self.viewport, pass)
+        {
+            log::warn!("spotlight render error: {e}");
         }
     }
 
