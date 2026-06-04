@@ -329,36 +329,35 @@ impl Grid {
             return;
         }
 
-        // Mover el contenido visible al scrollback antes de limpiar.
-        // Esto evita el conflicto entre nuestro reflow y el redraw que hace zsh al recibir
-        // SIGWINCH (zsh trackea su prompt internamente y deja artefactos si el grid no
-        // arranca limpio). El contenido sigue accesible con Ctrl+PageUp.
-        let mut last_non_empty = 0;
-        for r in 0..self.rows {
-            let row_slice = &self.cells[r * self.cols..(r + 1) * self.cols];
-            let wrapped = self.line_wrapped.get(r).copied().unwrap_or(false);
-            if wrapped || trim_trailing_blanks(row_slice) > 0 {
-                last_non_empty = r + 1;
+        // Preservamos el contenido visible copiando la región solapada al nuevo
+        // grid. NO empujamos al scrollback: las TUIs (`vim`, `claude`) redibujan
+        // todo al recibir SIGWINCH y eso duplicaría líneas. Las shells normales,
+        // en cambio, solo reimprimen el prompt, así que copiar evita que el resto
+        // del contenido se borre al cambiar de tamaño/panel.
+        //
+        // Al encoger filas anclamos al fondo (conserva el prompt y el cursor); al
+        // crecer, el contenido queda arriba. En columnas conservamos la parte
+        // izquierda.
+        let mut new_cells = vec![Cell::default(); rows * cols];
+        let mut new_wrapped = vec![false; rows];
+        let copy_rows = rows.min(self.rows);
+        let copy_cols = cols.min(self.cols);
+        let row_src_offset = self.rows - copy_rows; // filas a saltar desde arriba al encoger
+
+        for r in 0..copy_rows {
+            let src_r = r + row_src_offset;
+            for c in 0..copy_cols {
+                new_cells[r * cols + c] = self.cells[src_r * self.cols + c];
             }
-        }
-        for r in 0..last_non_empty {
-            let row_cells = self.cells[r * self.cols..(r + 1) * self.cols].to_vec();
-            let wrapped = self.line_wrapped.get(r).copied().unwrap_or(false);
-            self.scrollback.push_back(ScrollbackLine {
-                cells: row_cells,
-                wrapped,
-            });
-        }
-        while self.scrollback.len() > self.scrollback_limit {
-            self.scrollback.pop_front();
+            new_wrapped[r] = self.line_wrapped.get(src_r).copied().unwrap_or(false);
         }
 
-        self.cells = vec![Cell::default(); rows * cols];
-        self.line_wrapped = vec![false; rows];
+        self.cells = new_cells;
+        self.line_wrapped = new_wrapped;
         self.rows = rows;
         self.cols = cols;
-        self.cursor_row = 0;
-        self.cursor_col = 0;
+        self.cursor_row = self.cursor_row.saturating_sub(row_src_offset).min(rows - 1);
+        self.cursor_col = self.cursor_col.min(cols - 1);
     }
 
     fn extract_logical_with_cursor(&self) -> (Vec<Vec<Cell>>, usize, usize) {

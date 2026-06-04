@@ -36,6 +36,9 @@ pub struct PanePipeline {
     cursor_buffer: wgpu::Buffer,
     spotlight_buffer: wgpu::Buffer,
     backdrop_buffer: wgpu::Buffer,
+    selection_buffer: wgpu::Buffer,
+    selection_capacity: usize,
+    border_buffer: wgpu::Buffer,
 }
 
 impl PanePipeline {
@@ -180,6 +183,21 @@ impl PanePipeline {
             mapped_at_creation: false,
         });
 
+        let selection_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("selection instance buffer"),
+            size: (initial_capacity * std::mem::size_of::<PaneInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        // Borde del spotlight: 4 quads (arriba, abajo, izquierda, derecha).
+        let border_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("border instance buffer"),
+            size: (4 * std::mem::size_of::<PaneInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         Self {
             pipeline,
             vertex_buffer,
@@ -190,6 +208,9 @@ impl PanePipeline {
             cursor_buffer,
             spotlight_buffer,
             backdrop_buffer,
+            selection_buffer,
+            selection_capacity: initial_capacity,
+            border_buffer,
         }
     }
 
@@ -227,6 +248,29 @@ impl PanePipeline {
         pass.draw(0..6, 0..1);
     }
 
+    /// Borde de grosor `t` (en píxeles) dibujado hacia adentro de `rect`.
+    pub fn update_border(&self, queue: &wgpu::Queue, rect: Rect, t: f32, color: [f32; 4]) {
+        let instances = [
+            // arriba
+            PaneInstance { pos: [rect.x, rect.y], size: [rect.w, t], color },
+            // abajo
+            PaneInstance { pos: [rect.x, rect.y + rect.h - t], size: [rect.w, t], color },
+            // izquierda
+            PaneInstance { pos: [rect.x, rect.y], size: [t, rect.h], color },
+            // derecha
+            PaneInstance { pos: [rect.x + rect.w - t, rect.y], size: [t, rect.h], color },
+        ];
+        queue.write_buffer(&self.border_buffer, 0, bytemuck::cast_slice(&instances));
+    }
+
+    pub fn draw_border(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        pass.set_vertex_buffer(1, self.border_buffer.slice(..));
+        pass.draw(0..6, 0..4);
+    }
+
     pub fn update_cursor(&self, queue: &wgpu::Queue, rect: Rect, color: [f32; 4]) {
         let instance = PaneInstance {
             pos: [rect.x, rect.y],
@@ -242,6 +286,50 @@ impl PanePipeline {
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.set_vertex_buffer(1, self.cursor_buffer.slice(..));
         pass.draw(0..6, 0..1);
+    }
+
+    pub fn update_selection(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        rects: &[Rect],
+        color: [f32; 4],
+    ) {
+        if rects.is_empty() {
+            return;
+        }
+        let instances: Vec<PaneInstance> = rects
+            .iter()
+            .map(|r| PaneInstance {
+                pos: [r.x, r.y],
+                size: [r.w, r.h],
+                color,
+            })
+            .collect();
+
+        if instances.len() > self.selection_capacity {
+            let new_cap = instances.len().next_power_of_two();
+            self.selection_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("selection instance buffer (grown)"),
+                size: (new_cap * std::mem::size_of::<PaneInstance>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.selection_capacity = new_cap;
+        }
+
+        queue.write_buffer(&self.selection_buffer, 0, bytemuck::cast_slice(&instances));
+    }
+
+    pub fn draw_selection(&self, pass: &mut wgpu::RenderPass<'_>, count: u32) {
+        if count == 0 {
+            return;
+        }
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        pass.set_vertex_buffer(1, self.selection_buffer.slice(..));
+        pass.draw(0..6, 0..count);
     }
 
     pub fn update_uniforms(&self, queue: &wgpu::Queue, screen_size: [f32; 2]) {

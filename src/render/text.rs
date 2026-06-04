@@ -12,6 +12,8 @@ pub const CHAR_WIDTH: f32 = 7.8;
 pub const TEXT_PADDING: f32 = 8.0;
 pub const OVERLAY_FONT_SIZE: f32 = 12.0;
 pub const OVERLAY_LINE_HEIGHT: f32 = 14.0;
+/// Franja superior reservada en cada panel para la etiqueta (título). Lógica.
+pub const HEADER_HEIGHT: f32 = 20.0;
 
 pub struct Overlay {
     pub rect: Rect,
@@ -34,6 +36,7 @@ pub struct TextStage {
     cached_default_color: [u8; 3],
     line_height: f32,
     font_size: f32,
+    scale_factor: f32,
 }
 
 impl TextStage {
@@ -64,6 +67,36 @@ impl TextStage {
             cached_default_color: [0, 0, 0],
             line_height: LINE_HEIGHT,
             font_size: FONT_SIZE,
+            scale_factor: 1.0,
+        }
+    }
+
+    /// Reescala las métricas de fuente al factor DPI de la pantalla actual.
+    /// En Retina (scale_factor ≈ 2.0) duplica el tamaño en píxeles físicos
+    /// para que el texto se vea igual que en una pantalla 1x.
+    pub fn set_scale_factor(&mut self, scale_factor: f32) {
+        if (self.scale_factor - scale_factor).abs() < f32::EPSILON {
+            return;
+        }
+        self.scale_factor = scale_factor;
+        self.font_size = FONT_SIZE * scale_factor;
+        self.line_height = LINE_HEIGHT * scale_factor;
+
+        let metrics = Metrics::new(self.font_size, self.line_height);
+        for buf in &mut self.buffers {
+            buf.set_metrics(&mut self.font_system, metrics);
+        }
+        self.spotlight_buffer
+            .set_metrics(&mut self.font_system, metrics);
+        let overlay_metrics = Metrics::new(
+            OVERLAY_FONT_SIZE * scale_factor,
+            OVERLAY_LINE_HEIGHT * scale_factor,
+        );
+        for buf in &mut self.overlay_buffers {
+            buf.set_metrics(&mut self.font_system, overlay_metrics);
+        }
+        for v in &mut self.cached_versions {
+            *v = u64::MAX;
         }
     }
 
@@ -108,7 +141,7 @@ impl TextStage {
         let default_glyphon_color =
             GlyphonColor::rgb(default_color[0], default_color[1], default_color[2]);
 
-        let padding = TEXT_PADDING;
+        let padding = TEXT_PADDING * self.scale_factor;
         let default_attrs = Attrs::new().family(Family::Monospace);
 
         for i in 0..count {
@@ -156,7 +189,10 @@ impl TextStage {
         while self.overlay_buffers.len() < overlays.len() {
             self.overlay_buffers.push(Buffer::new(
                 &mut self.font_system,
-                Metrics::new(OVERLAY_FONT_SIZE, OVERLAY_LINE_HEIGHT),
+                Metrics::new(
+                    OVERLAY_FONT_SIZE * self.scale_factor,
+                    OVERLAY_LINE_HEIGHT * self.scale_factor,
+                ),
             ));
         }
         self.overlay_buffers.truncate(overlays.len());
@@ -234,7 +270,7 @@ impl TextStage {
         grid: &GridSnapshot,
         default_color: [u8; 3],
     ) {
-        let padding = TEXT_PADDING;
+        let padding = TEXT_PADDING * self.scale_factor;
         let inner_w = (rect.w - 2.0 * padding).max(1.0);
         let inner_h = (rect.h - 2.0 * padding).max(1.0);
 

@@ -23,6 +23,9 @@ portable-pty = "0.8"
 # Parser ANSI/VT100
 vte = "0.13"
 
+# Portapapeles del sistema (copiar/pegar)
+arboard = "3"
+
 # Emulación de terminal (re-activar cuando arreglemos rustix conflict)
 # alacritty_terminal = "0.24"
 

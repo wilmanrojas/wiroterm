@@ -10,6 +10,12 @@ use crate::render::pipeline::PanePipeline;
 use crate::render::text::{Overlay, TextStage};
 use crate::terminal::grid::GridSnapshot;
 
+/// Color translúcido del resaltado de selección (RGBA premultiplicado por alpha).
+const SELECTION_COLOR: [f32; 4] = [0.30, 0.50, 0.85, 0.38];
+
+/// Borde del panel en focus mode: ámbar opaco, contrasta con negro y verde.
+const SPOTLIGHT_BORDER_COLOR: [f32; 4] = [1.0, 0.62, 0.10, 1.0];
+
 pub struct Spotlight {
     pub rect: Rect,
     pub color: [f32; 4],
@@ -23,6 +29,7 @@ pub struct RenderContext {
     pub queue: wgpu::Queue,
     pub config: wgpu::SurfaceConfiguration,
     pub size: PhysicalSize<u32>,
+    pub scale_factor: f32,
     pub pane_pipeline: PanePipeline,
     pub text_stage: TextStage,
 }
@@ -80,7 +87,9 @@ impl RenderContext {
         surface.configure(&device, &config);
 
         let pane_pipeline = PanePipeline::new(&device, config.format);
-        let text_stage = TextStage::new(&device, &queue, config.format);
+        let mut text_stage = TextStage::new(&device, &queue, config.format);
+        let scale_factor = window.scale_factor() as f32;
+        text_stage.set_scale_factor(scale_factor);
 
         Ok(Self {
             surface,
@@ -88,9 +97,15 @@ impl RenderContext {
             queue,
             config,
             size,
+            scale_factor,
             pane_pipeline,
             text_stage,
         })
+    }
+
+    pub fn set_scale_factor(&mut self, scale_factor: f32) {
+        self.scale_factor = scale_factor;
+        self.text_stage.set_scale_factor(scale_factor);
     }
 
     pub fn resize(&mut self, new_size: PhysicalSize<u32>) {
@@ -105,12 +120,14 @@ impl RenderContext {
     pub fn render(
         &mut self,
         panes: &[Rect],
+        text_rects: &[Rect],
         grids: &[Option<GridSnapshot>],
         focused: Option<usize>,
         theme: Theme,
         cursor: Option<(Rect, [f32; 4])>,
         overlays: &[Overlay],
         spotlight: Option<&Spotlight>,
+        selection: &[Rect],
     ) -> Result<(), wgpu::SurfaceError> {
         self.pane_pipeline.update_uniforms(
             &self.queue,
@@ -131,7 +148,7 @@ impl RenderContext {
                 &self.device,
                 &self.queue,
                 (self.size.width, self.size.height),
-                panes,
+                text_rects,
                 grids,
                 theme.text_fg,
                 overlays,
@@ -142,12 +159,24 @@ impl RenderContext {
             self.pane_pipeline.update_cursor(&self.queue, rect, color);
         }
 
+        if !selection.is_empty() {
+            self.pane_pipeline.update_selection(
+                &self.device,
+                &self.queue,
+                selection,
+                SELECTION_COLOR,
+            );
+        }
+
         if let Some(sp) = spotlight {
             let full = Rect::new(0.0, 0.0, self.size.width as f32, self.size.height as f32);
             self.pane_pipeline
                 .update_backdrop(&self.queue, full, [0.0, 0.0, 0.0, 0.5]);
             self.pane_pipeline
                 .update_spotlight(&self.queue, sp.rect, sp.color);
+            let border_t = (2.0 * self.scale_factor).max(1.0);
+            self.pane_pipeline
+                .update_border(&self.queue, sp.rect, border_t, SPOTLIGHT_BORDER_COLOR);
             self.text_stage.prepare_spotlight(
                 &self.device,
                 &self.queue,
@@ -184,6 +213,8 @@ impl RenderContext {
                 occlusion_query_set: None,
             });
             self.pane_pipeline.draw(&mut pass, panes.len() as u32);
+            self.pane_pipeline
+                .draw_selection(&mut pass, selection.len() as u32);
             if has_text {
                 self.text_stage.render(&mut pass);
             }
@@ -191,6 +222,7 @@ impl RenderContext {
                 self.pane_pipeline.draw_backdrop(&mut pass);
                 self.pane_pipeline.draw_spotlight(&mut pass);
                 self.text_stage.render_spotlight(&mut pass);
+                self.pane_pipeline.draw_border(&mut pass);
             }
             if cursor.is_some() {
                 self.pane_pipeline.draw_cursor(&mut pass);
