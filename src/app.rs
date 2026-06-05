@@ -522,12 +522,17 @@ impl App {
         let Some(session) = self.sessions.get_mut(self.focused) else {
             return;
         };
-        if let Some(text) = &event.text {
-            let _ = session.write_input(text.as_bytes());
-        } else if let Key::Named(named) = event.logical_key {
+        // Las teclas nombradas con secuencia de terminal conocida (Backspace,
+        // flechas, Enter, Tab…) tienen prioridad sobre event.text, que en macOS
+        // trae códigos de función PUA (U+F700…) que el shell no entiende.
+        if let Key::Named(named) = event.logical_key {
             if let Some(bytes) = named_key_bytes(named) {
                 let _ = session.write_input(bytes);
+                return;
             }
+        }
+        if let Some(text) = &event.text {
+            let _ = session.write_input(text.as_bytes());
         }
     }
 }

@@ -124,6 +124,14 @@ pub struct Grid {
     pub scroll_offset: usize,
     pub cursor_row: usize,
     pub cursor_col: usize,
+    /// Wrap diferido (estilo VT/xterm): tras escribir en la última columna, el
+    /// cursor se queda ahí y solo salta de línea cuando llega el próximo carácter
+    /// imprimible. Evita filas en blanco espurias cuando una línea llena el ancho
+    /// exacto y luego viene un salto de línea.
+    pub pending_wrap: bool,
+    /// Modo inserción (IRM): al escribir, desplaza el resto de la fila a la
+    /// derecha en vez de sobrescribir. Lo usa zsh/readline para editar líneas.
+    pub insert_mode: bool,
     pub current_fg: Color,
     pub current_bg: Color,
     pub current_flags: CellFlags,
@@ -141,6 +149,8 @@ impl Grid {
             scroll_offset: 0,
             cursor_row: 0,
             cursor_col: 0,
+            pending_wrap: false,
+            insert_mode: false,
             current_fg: Color::Default,
             current_bg: Color::Default,
             current_flags: CellFlags::empty(),
@@ -152,7 +162,12 @@ impl Grid {
     }
 
     pub fn put_char(&mut self, ch: char) {
-        if self.cursor_col >= self.cols {
+        if self.cols == 0 || self.rows == 0 {
+            return;
+        }
+        // Wrap diferido: solo saltamos de línea al llegar el siguiente carácter,
+        // no al terminar de llenar la fila anterior.
+        if self.pending_wrap {
             if let Some(w) = self.line_wrapped.get_mut(self.cursor_row) {
                 *w = true;
             }
@@ -165,6 +180,11 @@ impl Grid {
             if let Some(w) = self.line_wrapped.get_mut(self.cursor_row) {
                 *w = false;
             }
+            self.pending_wrap = false;
+        }
+        // En modo inserción, abrir hueco desplazando el resto de la fila.
+        if self.insert_mode {
+            self.insert_chars(1);
         }
         let r = self.cursor_row.min(self.rows.saturating_sub(1));
         let c = self.cursor_col;
@@ -177,10 +197,16 @@ impl Grid {
         cell.fg = fg;
         cell.bg = bg;
         cell.flags = flags;
-        self.cursor_col += 1;
+        if self.cursor_col + 1 >= self.cols {
+            // Llegamos a la última columna: dejamos el wrap pendiente.
+            self.pending_wrap = true;
+        } else {
+            self.cursor_col += 1;
+        }
     }
 
     pub fn line_feed(&mut self) {
+        self.pending_wrap = false;
         if self.cursor_row + 1 < self.rows {
             self.cursor_row += 1;
         } else {
@@ -189,18 +215,46 @@ impl Grid {
     }
 
     pub fn carriage_return(&mut self) {
+        self.pending_wrap = false;
         self.cursor_col = 0;
     }
 
     pub fn backspace(&mut self) {
+        self.pending_wrap = false;
         if self.cursor_col > 0 {
             self.cursor_col -= 1;
         }
     }
 
     pub fn tab(&mut self) {
+        self.pending_wrap = false;
         let next = ((self.cursor_col / 8) + 1) * 8;
         self.cursor_col = next.min(self.cols.saturating_sub(1));
+    }
+
+    /// Reverse index (RI / ESC M): sube una fila; si está arriba, desplaza el
+    /// contenido hacia abajo dejando la fila superior en blanco.
+    pub fn reverse_index(&mut self) {
+        self.pending_wrap = false;
+        if self.cursor_row > 0 {
+            self.cursor_row -= 1;
+            return;
+        }
+        for r in (1..self.rows).rev() {
+            let (dst, src) = (r * self.cols, (r - 1) * self.cols);
+            for c in 0..self.cols {
+                self.cells[dst + c] = self.cells[src + c];
+            }
+            if r < self.line_wrapped.len() {
+                self.line_wrapped[r] = self.line_wrapped[r - 1];
+            }
+        }
+        for c in &mut self.cells[..self.cols] {
+            *c = Cell::default();
+        }
+        if let Some(w) = self.line_wrapped.first_mut() {
+            *w = false;
+        }
     }
 
     pub fn scroll_up(&mut self, n: usize) {
@@ -238,8 +292,47 @@ impl Grid {
     }
 
     pub fn move_cursor(&mut self, row: usize, col: usize) {
+        self.pending_wrap = false;
         self.cursor_row = row.min(self.rows.saturating_sub(1));
         self.cursor_col = col.min(self.cols.saturating_sub(1));
+    }
+
+    /// ICH: inserta `n` celdas en blanco en el cursor, empujando el resto de la
+    /// fila a la derecha. Las celdas que se salen del borde se pierden.
+    pub fn insert_chars(&mut self, n: usize) {
+        if self.cols == 0 || self.cursor_col >= self.cols {
+            return;
+        }
+        let n = n.min(self.cols - self.cursor_col);
+        if n == 0 {
+            return;
+        }
+        let row = self.cursor_row * self.cols;
+        let start = row + self.cursor_col;
+        let end = row + self.cols;
+        self.cells.copy_within(start..(end - n), start + n);
+        for c in &mut self.cells[start..start + n] {
+            *c = Cell::default();
+        }
+    }
+
+    /// DCH: borra `n` celdas en el cursor, desplazando el resto de la fila a la
+    /// izquierda y rellenando el final con blancos.
+    pub fn delete_chars(&mut self, n: usize) {
+        if self.cols == 0 || self.cursor_col >= self.cols {
+            return;
+        }
+        let n = n.min(self.cols - self.cursor_col);
+        if n == 0 {
+            return;
+        }
+        let row = self.cursor_row * self.cols;
+        let start = row + self.cursor_col;
+        let end = row + self.cols;
+        self.cells.copy_within((start + n)..end, start);
+        for c in &mut self.cells[(end - n)..end] {
+            *c = Cell::default();
+        }
     }
 
     pub fn erase_display(&mut self, mode: u16) {
@@ -319,6 +412,7 @@ impl Grid {
         if rows == self.rows && cols == self.cols {
             return;
         }
+        self.pending_wrap = false;
         if rows == 0 || cols == 0 {
             self.cells = Vec::new();
             self.line_wrapped = Vec::new();

@@ -24,7 +24,10 @@ impl Session {
             cols as usize,
             scrollback_limit,
         )));
-        spawn_reader_thread(reader, emulator.clone());
+        // Writer independiente para las respuestas del emulador (DSR/DA), así no
+        // compite con el writer de input del usuario.
+        let resp_writer = pty.master.take_writer().ok();
+        spawn_reader_thread(reader, emulator.clone(), resp_writer);
         Ok(Self { emulator, pty })
     }
 
@@ -75,7 +78,11 @@ impl Session {
     }
 }
 
-fn spawn_reader_thread(mut reader: Box<dyn Read + Send>, emu: Arc<Mutex<Emulator>>) {
+fn spawn_reader_thread(
+    mut reader: Box<dyn Read + Send>,
+    emu: Arc<Mutex<Emulator>>,
+    mut resp_writer: Option<Box<dyn Write + Send>>,
+) {
     thread::spawn(move || {
         let mut parser = Parser::new();
         let mut tmp = [0u8; 4096];
@@ -83,9 +90,19 @@ fn spawn_reader_thread(mut reader: Box<dyn Read + Send>, emu: Arc<Mutex<Emulator
             match reader.read(&mut tmp) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if let Ok(mut e) = emu.lock() {
+                    let responses = if let Ok(mut e) = emu.lock() {
                         for &b in &tmp[..n] {
                             parser.advance(&mut *e, b);
+                        }
+                        e.take_responses()
+                    } else {
+                        Vec::new()
+                    };
+                    // Responder consultas del programa (DSR/DA) hacia el PTY.
+                    if !responses.is_empty() {
+                        if let Some(w) = resp_writer.as_mut() {
+                            let _ = w.write_all(&responses);
+                            let _ = w.flush();
                         }
                     }
                 }

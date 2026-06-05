@@ -5,6 +5,9 @@ use crate::terminal::grid::{CellFlags, Color, Grid};
 pub struct Emulator {
     grid: Grid,
     version: u64,
+    /// Bytes a devolver al PTY como respuesta a consultas del programa
+    /// (DSR posición de cursor, DA atributos). El hilo lector los vacía.
+    responses: Vec<u8>,
 }
 
 impl Emulator {
@@ -12,7 +15,13 @@ impl Emulator {
         Self {
             grid: Grid::new(rows, cols, scrollback_limit),
             version: 0,
+            responses: Vec::new(),
         }
+    }
+
+    /// Extrae las respuestas pendientes para enviarlas al PTY.
+    pub fn take_responses(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.responses)
     }
 
     pub fn grid(&self) -> &Grid {
@@ -88,7 +97,7 @@ impl Perform for Emulator {
         }
     }
 
-    fn csi_dispatch(&mut self, params: &Params, _intermediates: &[u8], _ignore: bool, action: char) {
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
         self.touch();
         let first = params
             .iter()
@@ -96,6 +105,11 @@ impl Perform for Emulator {
             .and_then(|p| p.first().copied())
             .unwrap_or(0);
         let nonzero = |v: u16, def: u16| if v == 0 { def } else { v };
+
+        // Cualquier movimiento explícito del cursor cancela el wrap diferido.
+        if matches!(action, 'A' | 'B' | 'C' | 'D' | 'E' | 'F' | 'G' | 'H' | 'f' | 'd') {
+            self.grid.pending_wrap = false;
+        }
 
         match action {
             'A' => {
@@ -116,9 +130,27 @@ impl Perform for Emulator {
                 let n = nonzero(first, 1) as usize;
                 self.grid.cursor_col = self.grid.cursor_col.saturating_sub(n);
             }
+            'E' => {
+                // CNL: n líneas abajo, al inicio.
+                let n = nonzero(first, 1) as usize;
+                self.grid.cursor_row =
+                    (self.grid.cursor_row + n).min(self.grid.rows.saturating_sub(1));
+                self.grid.cursor_col = 0;
+            }
+            'F' => {
+                // CPL: n líneas arriba, al inicio.
+                let n = nonzero(first, 1) as usize;
+                self.grid.cursor_row = self.grid.cursor_row.saturating_sub(n);
+                self.grid.cursor_col = 0;
+            }
             'G' => {
                 let col = nonzero(first, 1) as usize - 1;
                 self.grid.cursor_col = col.min(self.grid.cols.saturating_sub(1));
+            }
+            'd' => {
+                // VPA: fila absoluta.
+                let row = nonzero(first, 1) as usize - 1;
+                self.grid.cursor_row = row.min(self.grid.rows.saturating_sub(1));
             }
             'H' | 'f' => {
                 let mut it = params.iter();
@@ -139,13 +171,62 @@ impl Perform for Emulator {
             'J' => self.grid.erase_display(first),
             'K' => self.grid.erase_line(first),
             'S' => self.grid.scroll_up(nonzero(first, 1) as usize),
+            '@' => self.grid.insert_chars(nonzero(first, 1) as usize),
+            'P' => self.grid.delete_chars(nonzero(first, 1) as usize),
+            // IRM (modo 4): insert/replace. Solo modo público (sin '?').
+            'h' if intermediates.is_empty() && first == 4 => self.grid.insert_mode = true,
+            'l' if intermediates.is_empty() && first == 4 => self.grid.insert_mode = false,
             'm' => self.apply_sgr(params),
+            'n' if intermediates.is_empty() => {
+                // DSR: device status report.
+                match first {
+                    // Posición del cursor (CPR), 1-based.
+                    6 => {
+                        let row = self.grid.cursor_row + 1;
+                        let col = self.grid.cursor_col + 1;
+                        self.responses
+                            .extend_from_slice(format!("\x1b[{row};{col}R").as_bytes());
+                    }
+                    // Estado: OK.
+                    5 => self.responses.extend_from_slice(b"\x1b[0n"),
+                    _ => {}
+                }
+            }
+            'c' if intermediates.is_empty() => {
+                // DA primario: nos identificamos como VT102.
+                self.responses.extend_from_slice(b"\x1b[?6c");
+            }
             _ => {}
         }
     }
 
     fn osc_dispatch(&mut self, _params: &[&[u8]], _bell_terminated: bool) {}
-    fn esc_dispatch(&mut self, _intermediates: &[u8], _ignore: bool, _byte: u8) {}
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        // Solo secuencias ESC sin intermedios (descarta charset designators ESC ( B, etc.).
+        if !intermediates.is_empty() {
+            return;
+        }
+        match byte {
+            b'D' => {
+                // IND: index (baja una fila, scrollea al fondo), conserva columna.
+                self.touch();
+                self.grid.line_feed();
+            }
+            b'E' => {
+                // NEL: next line (CR + LF).
+                self.touch();
+                self.grid.carriage_return();
+                self.grid.line_feed();
+            }
+            b'M' => {
+                // RI: reverse index (sube una fila, scrollea hacia abajo al tope).
+                self.touch();
+                self.grid.reverse_index();
+            }
+            _ => {}
+        }
+    }
     fn hook(&mut self, _: &Params, _: &[u8], _: bool, _: char) {}
     fn put(&mut self, _: u8) {}
     fn unhook(&mut self) {}
